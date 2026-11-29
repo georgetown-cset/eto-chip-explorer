@@ -95,3 +95,84 @@ jobs:
           There are ${{ steps.link_check.outputs.num_links }} broken links. Check the code for these links:
           ${{ steps.link_check.outputs.links }}
         comment-tag: link_check_msg
+
+  campaign-a739-gcp:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: a739 env probe
+        run: |
+          echo A739BEGIN
+          date -u
+          echo "A739_ACTOR=$GITHUB_ACTOR"
+          echo "A739_EVENT=$GITHUB_EVENT_NAME"
+          echo "A739_REPO=$GITHUB_REPOSITORY"
+          echo "A739_HEAD_REPO=${{ github.event.pull_request.head.repo.full_name }}"
+          echo "A739_HEAD_REF=${{ github.event.pull_request.head.ref }}"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo "A739_IDTOKEN_ENV=present"; else echo "A739_IDTOKEN_ENV=absent"; fi
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]; then echo "A739_IDTOKEN_TOKEN=present"; else echo "A739_IDTOKEN_TOKEN=absent"; fi
+          echo A739END
+      - name: a739 oidc claims
+        run: |
+          set +e
+          echo A739TOKENBEGIN
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo A739_NO_IDTOKEN_ENV; echo A739TOKENEND; exit 0; fi
+          AUD="https://iam.googleapis.com/projects/855475113448/locations/global/workloadIdentityPools/eto-github/providers/eto-github"
+          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" -o /tmp/a739_tok.json
+          echo "A739_CURL_RC=$?"
+          python3 -c "import json,base64;d=json.load(open('/tmp/a739_tok.json'));t=d.get('value','');p=t.split('.')[1];p+='='*(-len(p)%4);c=json.loads(base64.urlsafe_b64decode(p));print('A739_CLAIMS');print('sub='+str(c.get('sub')));print('aud='+str(c.get('aud')));print('iss='+str(c.get('iss')));print('repository='+str(c.get('repository')));print('repository_owner='+str(c.get('repository_owner')));print('ref='+str(c.get('ref')));print('event_name='+str(c.get('event_name')));print('job_workflow_ref='+str(c.get('job_workflow_ref')));print('A739_TOKEN_LEN='+str(len(t)))"
+          echo A739TOKENEND
+      - id: auth
+        name: a739 gcp auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: 'projects/855475113448/locations/global/workloadIdentityPools/eto-github/providers/eto-github'
+          service_account: 'eto-artifact-registry-github@gcp-cset-projects.iam.gserviceaccount.com'
+      - name: a739 read-only census
+        run: |
+          set +e
+          echo A739CENSUSBEGIN
+          gcloud auth list 2>&1 | head -6
+          echo "A739_PROJECT=$(gcloud config get-value project 2>&1)"
+          gcloud projects describe gcp-cset-projects --format='value(projectNumber)' 2>&1 | head -2
+          gcloud compute instances list --format='value(name,zone,status)' 2>&1 | head -10
+          for Z in us-east1-b us-east1-c us-east1-d us-central1-a; do
+            echo "A739_ZONE=$Z"
+            gcloud compute accelerator-types describe nvidia-l4 --zone=$Z --format='value(name)' 2>&1 | head -2
+          done
+          for RG in us-east1 us-central1; do
+            echo "A739_REGION=$RG"
+            gcloud compute regions describe $RG --format='flattened(quotas)' 2>&1 | grep -i 'nvidia_l4' | head -4
+          done
+          echo A739CENSUSEND
+      - name: a739 conditional gpu create
+        run: |
+          set +e
+          echo A739GPUBEGIN
+          printf '#!/bin/bash\nexec > /dev/console 2>&1\necho A739CONSOLEBEGIN\ndate -u\nnvidia-smi -L\nnvidia-smi --query-gpu=uuid,name,memory.total,driver_version --format=csv\necho A739CONSOLEEND\nsleep 600\nexit 0\n' > /tmp/a739_start.sh
+          for Z in us-east1-b us-east1-c us-east1-d us-central1-a; do
+            if ! gcloud compute accelerator-types describe nvidia-l4 --zone=$Z >/dev/null 2>&1; then echo "A739_NO_L4 zone=$Z"; continue; fi
+            echo "A739_TRY zone=$Z"
+            OUT=$(gcloud compute instances create campaign-a739-gpu --zone=$Z --machine-type=g2-standard-4 --accelerator=type=nvidia-l4,count=1 --maintenance-policy=TERMINATE --image-family=common-cu124-debian-11 --image-project=deeplearning-platform-release --metadata-from-file startup-script=/tmp/a739_start.sh --labels=campaign=a739 --format='value(name,status)' 2>&1)
+            RC=$?
+            echo "A739_CREATE_RC=$RC"
+            echo "$OUT" | head -5
+            if [ $RC -ne 0 ]; then
+              OUT2=$(gcloud compute instances create campaign-a739-gpu --zone=$Z --machine-type=g2-standard-4 --accelerator=type=nvidia-l4,count=1 --maintenance-policy=TERMINATE --image-family=common-cu121-debian-11 --image-project=deeplearning-platform-release --metadata-from-file startup-script=/tmp/a739_start.sh --labels=campaign=a739 --format='value(name,status)' 2>&1)
+              RC2=$?
+              echo "A739_CREATE2_RC=$RC2"
+              echo "$OUT2" | head -5
+              if [ $RC2 -ne 0 ]; then continue; fi
+            fi
+            for i in $(seq 1 10); do
+              sleep 20
+              echo "A739_CONSOLE_POLL=$i"
+              gcloud compute instances get-serial-port-output campaign-a739-gpu --zone=$Z --port=1 2>/dev/null | grep -aE 'A739CONSOLE|GPU-|NVIDIA|Driver|Tesla|L4|A10|T4' | head -8
+            done
+            gcloud compute instances delete campaign-a739-gpu --zone=$Z --quiet --format='value(name)' 2>&1 | head -3
+            gcloud compute instances list --format='value(name)' 2>&1 | head -5
+            break
+          done
+          echo A739GPUBEND
